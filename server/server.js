@@ -1,43 +1,56 @@
-// cortes server — fastify + socket.io transport over a bus, orbital-style:
-// deliberately thin. Sources publish { item } onto the bus, the store
-// persists, and this file only adds (1) a socket.io gateway that answers
-// { query } shapes and (2) fan-out of item changes to connected clients.
-// Plus static serving of the built client.
+// The island's server: the built page, its settings, tide predictions, and the hand-made layers kept in this repository.
+//
+// It collects nothing. Until 20 December 2026 it also polled a dozen feeds every fifteen minutes, scored and placed what
+// it found with a model, and kept it in its own Mongo. All of that is done now by ontology.monster
+// (github.com/anselm/ontology-scraper), which follows the island as one of its places; the page asks its public API
+// directly (client/src/net.js). What stays here is what belongs to this place and nobody else's: the gazetteer,
+// the coastline, and the curated layers in data/.
 
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { Server as SocketServer } from 'socket.io';
-import { createBus } from '@orbitalfoundation/bus';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { FERRY_ROUTE, ISLAND, PLACES } from './gazetteer.js';
+import { makeItem } from './schema.js';
+import seeds from './sources/seeds.js';
+import facts from './sources/facts.js';
 
 function readJson(url, fallback) {
   try { return JSON.parse(readFileSync(new URL(url, import.meta.url), 'utf8')); }
   catch { return fallback; }
 }
-import { attachStore } from './store.js';
-import { startScheduler, runOnce } from './scheduler.js';
-import { FERRY_ROUTE, ISLAND, PLACES } from './gazetteer.js';
 
-const clean = (v) => JSON.parse(JSON.stringify(v ?? null));
+// The curated layers: cultural anchors (data/seeds.json) and the island almanac, lore and spots (data/claude-*.json,
+// data/spots.json). Read once from the repository's own files; each must come with its point.
+async function curated(log) {
+  const out = [];
+  for (const layer of [seeds, facts]) {
+    try {
+      for (const raw of await layer.fetch()) {
+        const item = makeItem(raw);
+        if (!item?.geo) continue;
+        // the almanac reaches into the wider storyshed, but an entry written for another island is not this one's
+        if (Math.abs(item.geo.lat - ISLAND.lat) > 0.6 || Math.abs(item.geo.lon - ISLAND.lon) > 0.9) continue;
+        item.meta.category ??= 'culture';
+        item.meta.importance ??= 0.6;
+        out.push(item);
+      }
+    } catch (err) { log.warn(`[curated] ${layer.name}: ${err.message}`); }
+  }
+  return out;
+}
 
 export async function createServer({
   port = Number(process.env.PORT ?? 8000),
   host = '0.0.0.0',
-  mongoUrl = process.env.MONGO_URL ?? 'mongodb://localhost:27017',
   webDist = new URL('../client/dist', import.meta.url).pathname,
-  tickSeconds = Number(process.env.TICK_SECONDS ?? 900),
   logger = true,
 } = {}) {
-  const bus = createBus({ description: 'cortes' });
   const app = Fastify({ logger });
   const log = app.log;
+  const layers = await curated(log);
 
-  const store = await attachStore(bus, { mongoUrl, dbName: process.env.MONGO_DB ?? 'cortes', log });
-
-  app.get('/api/health', async () => ({
-    ok: true, store: store.backend, items: await store.count(),
-  }));
+  app.get('/api/health', async () => ({ ok: true, collects: false, curated: layers.length }));
 
   // client bootstrap: keys + world constants + deploy config stay server-side
   app.get('/api/config', async () => ({
@@ -45,14 +58,16 @@ export async function createServer({
     island: ISLAND,
     places: PLACES,
     ferryRoute: FERRY_ROUTE,
+    // where the news, sightings, photographs and landmarks come from, and under which place id
+    news: { from: process.env.NEWS_FROM ?? 'https://ontology.monster', place: process.env.NEWS_PLACE ?? 'cortes' },
     perimeter: readJson('../data/perimeter.json', []), // real OSM coastlines
     ...readJson('../config.json', {}),                 // carve, exaggeration, radio…
   }));
 
-  app.post('/api/fetch', async () => ({ ok: true, stats: await runOnce(bus, log) }));
+  app.get('/api/curated', async () => layers);
 
-  // tide predictions — DFO/CHS Whaletown station, hourly, cached for an hour
-  const WHALETOWN_STATION = '5cebf1de3d0f4a073c4bb987';
+  // tide predictions from the Canadian Hydrographic Service, hourly, kept for an hour
+  const TIDE_STATION = '5cebf1de3d0f4a073c4bb987'; // Whaletown
   let tideCache = { at: 0, data: null };
   app.get('/api/tides', async () => {
     if (Date.now() - tideCache.at < 3600_000 && tideCache.data) return tideCache.data;
@@ -60,8 +75,8 @@ export async function createServer({
       const from = new Date(Date.now() - 3600_000).toISOString().slice(0, 13) + ':00:00Z';
       const to = new Date(Date.now() + 30 * 3600_000).toISOString().slice(0, 13) + ':00:00Z';
       const res = await fetch(
-        `https://api-iwls.dfo-mpo.gc.ca/api/v1/stations/${WHALETOWN_STATION}/data?time-series-code=wlp&from=${from}&to=${to}&resolution=SIXTY_MINUTES`,
-        { headers: { 'User-Agent': 'cortes-viz/0.1' }, signal: AbortSignal.timeout(15000) },
+        `https://api-iwls.dfo-mpo.gc.ca/api/v1/stations/${TIDE_STATION}/data?time-series-code=wlp&from=${from}&to=${to}&resolution=SIXTY_MINUTES`,
+        { headers: { 'User-Agent': 'island-viz/0.3' }, signal: AbortSignal.timeout(15000) },
       );
       const raw = await res.json();
       const series = raw.map((p) => ({ t: p.eventDate, v: p.value }));
@@ -82,39 +97,6 @@ export async function createServer({
 
   await app.listen({ port, host });
   const actualPort = app.server.address().port;
-  const io = new SocketServer(app.server, { cors: { origin: true } }); // vite dev runs on another port
-
-  // --- gateway: an allowlist of shapes, never a pipe ---
-  io.on('connection', (socket) => {
-    socket.on('items', async (msg, ack) => {
-      if (typeof ack !== 'function') return;
-      try {
-        const q = msg?.query && typeof msg.query === 'object' ? msg.query : {};
-        const items = await store.query({
-          limit: Number(q.limit) || 500,
-          category: typeof q.category === 'string' ? q.category : null,
-          since: typeof q.since === 'string' ? q.since : null,
-        });
-        ack(clean({ ok: true, items }));
-      } catch (err) {
-        ack({ ok: false, error: err.message });
-      }
-    });
-  });
-
-  // --- fan-out: every persisted change goes to every client ---
-  bus.register({
-    id: 'server.fanout',
-    resolve(event) {
-      if (event?.item_changed) io.emit('item', clean(event.item_changed));
-    },
-  });
-
-  const scheduler = startScheduler(bus, { tickSeconds, log });
-
-  log.info(`cortes up on :${actualPort} (store=${store.backend}, tick=${tickSeconds}s)`);
-  return {
-    bus, store, app, io, port: actualPort,
-    async close() { scheduler?.stop(); io.close(); await app.close(); },
-  };
+  log.info(`${ISLAND.name} up on :${actualPort} (${layers.length} curated; everything else is read from ${process.env.NEWS_FROM ?? 'https://ontology.monster'})`);
+  return { app, port: actualPort, async close() { await app.close(); } };
 }
