@@ -22,6 +22,7 @@ import { createSound } from './world/sound.js';
 import { createCards, CATEGORY_COLORS, CATEGORY_ORDER } from './cards.js';
 import { connect } from './net.js';
 import { createIssues } from './issues.js';
+import { createEvents } from './events.js';
 
 const canvas = document.getElementById('scene');
 const cardsEl = document.getElementById('cards');
@@ -58,10 +59,11 @@ const worldNow = () => new Date(Date.now() + timeOffsetMs);
 
 async function boot() {
   const pending = [];
-  let issues = null, issuesWaiting = null;
+  let issues = null, issuesWaiting = null, events = null, eventsWaiting = null;
   const { config, from } = await connect({
     onItem: (item) => { if (world) world.cards.upsert(item); else pending.push(item); },
     onIssues: (list, read) => { if (issues) issues.set(list, read); else issuesWaiting = [list, read]; },
+    onEvents: (list) => { if (events) events.set(list); else eventsWaiting = list; },
   });
   issues = createIssues({
     el: document.getElementById('issues'), linkEl: document.getElementById('issues-link'), from,
@@ -69,6 +71,12 @@ async function boot() {
   });
   if (issuesWaiting) issues.set(...issuesWaiting);
   if (params.has('issues')) issues.open(); // ?issues opens the sheet, for a link straight to it
+  events = createEvents({
+    el: document.getElementById('events'), linkEl: document.getElementById('events-link'),
+    onShow: (id) => world?.cards.focusId?.(id),
+  });
+  if (eventsWaiting) events.set(eventsWaiting);
+  if (params.has('events')) events.open(); // ?events opens the list of what is on
 
   const EXAG = Math.max(1, Math.min(4, Number(params.get('ex')) || config.exaggeration || 1.6));
   const CARVE = params.has('carve') ? params.get('carve') !== '0' : Boolean(config.carve);

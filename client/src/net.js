@@ -8,7 +8,8 @@
 // What comes back is turned into the item shape the cards draw:
 //   { id, source: { adapter, url, author }, content: { title, summary, image, link, publishedAt },
 //     geo: { lat, lon, place, method }, meta: { category, importance, topics, tier } }
-// Only what has a point becomes a card. A fact without one is still in the issues list.
+// Only what has a point becomes a card. A fact without one is still in the issues list, and an event without one is
+// still in the list of what is on.
 //   ?news-from=<address> asks another copy of the service; ?news=0 leaves it out.
 
 const EVERY_MS = 15 * 60 * 1000;
@@ -39,6 +40,20 @@ function fromMedia(m) {
   };
 }
 
+// An event from the island's calendar (Tideline's), still to come. Its date is when it starts, so the card says the day
+// and weighs more the sooner it is. Its point is its venue's, where the venue is a place the service knows.
+function fromEvent(m) {
+  if (m.lat == null || m.lon == null) return null;
+  const days = (Date.parse(m.published) - Date.now()) / 864e5;
+  return {
+    id: `media:${m.id}`, kind: 'item',
+    source: { adapter: 'tideline', url: m.url, author: m.author },
+    content: { title: m.title, summary: m.summary, image: web(m.image), link: web(m.url) ?? '#', publishedAt: m.published, startsAt: m.published, endsAt: m.ends },
+    geo: { lat: m.lat, lon: m.lon, place: m.place, method: 'gazetteer' },
+    meta: { category: 'event', importance: days < 3 ? 0.85 : days < 10 ? 0.7 : 0.55, topics: m.topics ?? [], tier: 'float' },
+  };
+}
+
 // A fact is one thing a source said, with the date and place the text gave. It means "this source said this".
 function fromFact(f) {
   if (f.lat == null || f.lon == null) return null;
@@ -59,7 +74,7 @@ function fromFact(f) {
   };
 }
 
-export async function connect({ onItem, onIssues = () => {}, onState = () => {} }) {
+export async function connect({ onItem, onIssues = () => {}, onEvents = () => {}, onState = () => {} }) {
   const config = await (await fetch('/api/config')).json();
   const params = new URLSearchParams(location.search);
   const from = (params.get('news-from') || config.news?.from || 'https://ontology.monster').replace(/\/$/, '');
@@ -82,6 +97,8 @@ export async function connect({ onItem, onIssues = () => {}, onState = () => {} 
       ask('media?kind=landmark&placed=1&limit=400').then((r) => r.data.map(fromMedia).forEach(give)),
       ask('media?kind=post&placed=1&limit=50').then((r) => r.data.map(fromMedia).forEach(give)),
       ask('issues').then((r) => onIssues(r.data, r.meta?.read ?? null)),
+      // what is on from today, soonest first; every one goes to the list, those with a point are also drawn
+      ask(`media?kind=event&order=soonest&limit=300&since=${new Date().toISOString().slice(0, 10)}`).then((r) => { onEvents(r.data); r.data.map(fromEvent).forEach(give); }),
     ];
     const done = await Promise.allSettled(jobs);
     const failed = done.filter((d) => d.status === 'rejected');

@@ -21,12 +21,14 @@ places, and the page asks that service's public API (https://ontology.monster/de
 - `/api/v1/places/cortes/facts?placed=1` for news: each card is one thing one source said, where the text names a mapped place;
 - `/api/v1/places/cortes/media?kind=sighting|photo|landmark|post` for sightings, photographs, landmarks and posts;
 - `/api/v1/places/cortes/issues` for the "issues" sheet: the matters the island is dealing with, read once a day.
+- `/api/v1/places/cortes/media?kind=event&order=soonest&since=<today>` for what is coming up, from Tideline's calendar:
+  the "what's on" list, and a card at the venue where the venue is a place on the map.
 
 `client/src/net.js` is the only code that talks to the service and turns its answers into the cards' item shape.
 The server here (`server/server.js`) serves the built page, `/api/config`, `/api/tides` and `/api/curated` (the
 hand-made layers in `data/`: cultural anchors, the island almanac, lore and spots). There is no database.
 `NEWS_FROM` and `NEWS_PLACE` in `.env`, or `?news-from=` on the page, point it at another copy of the service;
-`?issues` opens the issues sheet.
+`?issues` opens the issues sheet; `?events` opens what's on.
 
 Until that date the server polled a dozen feeds itself, scored and placed them with a model and kept them in Mongo.
 That code is in the history, and the first three points of "What it does" below describe it.

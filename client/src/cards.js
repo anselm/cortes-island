@@ -37,9 +37,17 @@ function ageDays(item) {
   return Number.isFinite(t) ? Math.max(0, (Date.now() - t) / DAY) : null;
 }
 
-// recency weight: this week ≈ 1, fades to 0.25 over ~4 months; reference never fades
+// days until an event that is still to come starts; null for everything else
+function daysAhead(item) {
+  const t = Date.parse(item.content.startsAt ?? '');
+  return Number.isFinite(t) && t > Date.now() ? (t - Date.now()) / DAY : null;
+}
+
+// recency weight: this week ≈ 1, fades to 0.25 over ~4 months; reference never fades; an event to come weighs by how soon
 function recency(item) {
   if (item.meta.category === 'reference') return 0.8;
+  const a = daysAhead(item);
+  if (a != null) return 0.3 + 0.7 * Math.exp(-a / 14);
   const d = ageDays(item);
   if (d == null) return 0.3; // an undated thing neither leads nor fades away
   return 0.25 + 0.75 * Math.exp(-d / 45);
@@ -163,6 +171,14 @@ export function createCards({ scene, camera, frame, container, detailEl, onFocus
   }
 
   function timeago(item) {
+    const a = daysAhead(item);
+    if (a != null) { // an event to come: its day and hour, in the island's time
+      const t = new Date(item.content.startsAt), opt = { timeZone: 'America/Vancouver' };
+      const sameDay = (x) => x.toLocaleDateString('en-CA', opt) === t.toLocaleDateString('en-CA', opt);
+      const hour = t.toLocaleTimeString('en-CA', { ...opt, hour: 'numeric', minute: '2-digit' }).replace(':00', '').replace(/\.m\.$/, 'm');
+      const dayName = sameDay(new Date()) ? 'today' : sameDay(new Date(Date.now() + DAY)) ? 'tomorrow' : t.toLocaleDateString('en-CA', { ...opt, weekday: 'short', month: 'short', day: 'numeric' });
+      return `${dayName} ${hour}`;
+    }
     const d = ageDays(item);
     if (d == null) return '';
     if (d < 1) return 'today';
